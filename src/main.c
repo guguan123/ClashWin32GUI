@@ -1,15 +1,11 @@
 /*
- * Clash Mini Reloaded — a tiny tray launcher for the Clash (mihomo) core.
+ * Clash GUI — a tiny tray launcher for the Clash (mihomo) core.
  *
  * It starts the core with your config file as-is, keeps subscriptions up to
- * date, gracefully reloads the core when the active config changes, can point
- * the Windows system proxy at it, and can fetch a web dashboard on demand.
+ * date, and gracefully reloads the core when the active config changes.
  */
 #include "common.h"
-#include <winsock2.h>
-#include <ws2tcpip.h>
 #include <shellapi.h>
-#include <bcrypt.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,14 +13,8 @@
 #include <wchar.h>
 #include "resource.h"
 
-#define WND_CLASS        L"ClashMiniReloadedWnd"
-#define MUTEX_NAME       L"Local\\ClashMiniReloaded"
-#define RUN_KEY          L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
-#define RUN_VALUE        L"ClashMiniReloaded"
-#define DEFAULT_WEBUI    L"https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip"
-#define WEBUI_OPEN_TPL   L"http://{host}:{port}/ui/#/setup?hostname={host}&port={port}&secret={secret}"
-#define MIHOMO_RELEASES  L"https://github.com/MetaCubeX/mihomo/releases"
-#define CORE_RETRY_MS    (10ULL * 60 * 1000)
+#define WND_CLASS        L"ClashWin32GUIWnd"
+#define MUTEX_NAME       L"Local\\ClashWin32GUI"
 #define UPDATE_CHECK_MS  (10 * 60 * 1000)
 #define FAIL_RETRY_MS    (30ULL * 60 * 1000)
 #define MAX_PROFILES     200
@@ -39,48 +29,33 @@ enum {
     WM_APP_UPDATE_DONE,
     WM_APP_DIR_CHANGED,
     WM_APP_ALREADY,
-    WM_APP_WEBUI_DONE,
     WM_APP_QUIT,
-    WM_APP_CORE_DL_DONE,
 };
 
-enum { TIMER_UPDATE = 1, TIMER_DEBOUNCE, TIMER_TRAY, TIMER_OPEN_UI };
+enum { TIMER_UPDATE = 1, TIMER_DEBOUNCE, TIMER_TRAY };
 
 enum {
-    ID_STATUS = 100, ID_SYSPROXY, ID_DASHBOARD, ID_WEBUI_ENABLE, ID_WEBUI_UPDATE, ID_UPDATE_SUBS,
+    ID_STATUS = 100, ID_UPDATE_SUBS,
     ID_ADD_SUB, ID_EDIT_PROFILE, ID_OPEN_DIR, ID_OPEN_DATA, ID_START, ID_RESTART, ID_STOP, ID_LOG,
-    ID_SETTINGS, ID_AUTOSTART, ID_EXIT, ID_UPDATE_CORE,
+    ID_SETTINGS, ID_EXIT,
     ID_PROFILE_BASE = 1000,
 };
 
 /* ------------------------------------------------------------------------ strings */
 
 enum {
-    S_RUNNING, S_STOPPED, S_SYSPROXY, S_DASHBOARD, S_OPEN_DASHBOARD, S_WEBUI_ENABLE,
-    S_WEBUI_UPDATE, S_WEBUI_DOWNLOADING, S_WEBUI_READY, S_WEBUI_FAILED, S_WEBUI_NO_INDEX,
-    S_WEBUI_OLD_CORE, S_PROFILES, S_NO_PROFILES, S_UPDATE_SUBS, S_UPDATING, S_ADD_SUB,
+    S_RUNNING, S_STOPPED,
+    S_PROFILES, S_NO_PROFILES, S_UPDATE_SUBS, S_UPDATING, S_ADD_SUB,
     S_EDIT_PROFILE, S_OPEN_DIR, S_OPEN_DATA, S_START, S_RESTART, S_STOP, S_LOG, S_SETTINGS,
-    S_AUTOSTART, S_EXIT, S_ERROR, S_ERR_NO_CORE, S_ERR_NO_PROFILE, S_ERR_PROFILE_MISSING,
-    S_ERR_START, S_CORE_EXITED, S_APPLIED, S_APPLY_FAILED, S_NO_PORT, S_NO_UI, S_SUB_FAILED,
+    S_EXIT, S_ERROR, S_ERR_NO_CORE, S_ERR_NO_PROFILE, S_ERR_PROFILE_MISSING,
+    S_ERR_START, S_CORE_EXITED, S_APPLIED, S_APPLY_FAILED, S_SUB_FAILED,
     S_SUB_DONE, S_SUB_DONE_FMT, S_SUB_BUSY, S_NO_SUBS, S_NOT_CLASH, S_ALREADY_RUNNING, S_NO_LOG,
-    S_DLG_TITLE, S_DLG_NAME, S_DLG_URL, S_DLG_HINT, S_BTN_OK, S_BTN_CANCEL, S_ERR_INPUT,
-    S_UPDATE_CORE, S_CORE_DOWNLOADING, S_CORE_READY, S_CORE_UPTODATE, S_CORE_DL_FAILED,
-    S_CORE_DL_HINT, S_CORE_CUSTOM, S_CORE_NO_EXE, S_COUNT
+    S_DLG_TITLE, S_DLG_NAME, S_DLG_URL, S_DLG_HINT, S_BTN_OK, S_BTN_CANCEL, S_ERR_INPUT, S_COUNT
 };
 
 static const wchar_t *const kStrZh[S_COUNT] = {
     [S_RUNNING] = L"内核运行中",
     [S_STOPPED] = L"内核已停止",
-    [S_SYSPROXY] = L"系统代理",
-    [S_DASHBOARD] = L"控制面板",
-    [S_OPEN_DASHBOARD] = L"打开控制面板",
-    [S_WEBUI_ENABLE] = L"启用内置面板",
-    [S_WEBUI_UPDATE] = L"更新内置面板",
-    [S_WEBUI_DOWNLOADING] = L"正在下载内置面板…",
-    [S_WEBUI_READY] = L"内置控制面板已就绪",
-    [S_WEBUI_FAILED] = L"内置面板下载失败",
-    [S_WEBUI_NO_INDEX] = L"下载的压缩包里找不到 index.html。",
-    [S_WEBUI_OLD_CORE] = L"当前内核不支持 -ext-ui / -ext-ctl 参数，请更新到较新的 mihomo。",
     [S_PROFILES] = L"配置",
     [S_NO_PROFILES] = L"(没有配置文件)",
     [S_UPDATE_SUBS] = L"立即更新订阅",
@@ -94,18 +69,15 @@ static const wchar_t *const kStrZh[S_COUNT] = {
     [S_STOP] = L"停止内核",
     [S_LOG] = L"查看内核日志",
     [S_SETTINGS] = L"编辑设置",
-    [S_AUTOSTART] = L"开机启动",
     [S_EXIT] = L"退出",
     [S_ERROR] = L"出错了",
-    [S_ERR_NO_CORE] = L"找不到 Clash 内核。请把 mihomo.exe 放进数据目录的 core 文件夹 (菜单“打开数据目录”)，或在设置里指定 Core。",
+    [S_ERR_NO_CORE] = L"找不到 Mihomo 内核。请把 mihomo-windows-*.exe 放在程序旁边，或将它所在的目录加入 PATH。",
     [S_ERR_NO_PROFILE] = L"没有可用的配置。请添加订阅，或把 YAML 配置放进 profiles 目录。",
     [S_ERR_PROFILE_MISSING] = L"配置文件不存在：%ls",
     [S_ERR_START] = L"内核启动失败",
     [S_CORE_EXITED] = L"内核已退出 (代码 %lu)",
     [S_APPLIED] = L"已加载配置",
     [S_APPLY_FAILED] = L"配置未能加载",
-    [S_NO_PORT] = L"当前配置没有 mixed-port 或 port，无法设置系统代理。",
-    [S_NO_UI] = L"没有可用的控制面板。可以在“控制面板”菜单里启用内置面板，或在配置里设置 external-controller 和 external-ui。",
     [S_SUB_FAILED] = L"订阅更新失败：%ls",
     [S_SUB_DONE] = L"订阅更新完成",
     [S_SUB_DONE_FMT] = L"成功 %d 个，失败 %d 个",
@@ -121,29 +93,11 @@ static const wchar_t *const kStrZh[S_COUNT] = {
     [S_BTN_OK] = L"确定",
     [S_BTN_CANCEL] = L"取消",
     [S_ERR_INPUT] = L"请输入以 http:// 或 https:// 开头的订阅链接。",
-    [S_UPDATE_CORE] = L"更新内核",
-    [S_CORE_DOWNLOADING] = L"正在从 GitHub 下载 mihomo 内核…",
-    [S_CORE_READY] = L"内核已就绪：mihomo %ls",
-    [S_CORE_UPTODATE] = L"内核已是最新版本：mihomo %ls",
-    [S_CORE_DL_FAILED] = L"内核下载失败",
-    [S_CORE_DL_HINT] = L"可以在设置里填写 GitHubProxy 加速，或手动把 mihomo.exe 放进数据目录的 core 文件夹。",
-    [S_CORE_CUSTOM] = L"设置里指定了 Core，不会自动更新它。",
-    [S_CORE_NO_EXE] = L"压缩包里找不到内核程序。",
 };
 
 static const wchar_t *const kStrEn[S_COUNT] = {
     [S_RUNNING] = L"Core running",
     [S_STOPPED] = L"Core stopped",
-    [S_SYSPROXY] = L"System Proxy",
-    [S_DASHBOARD] = L"Dashboard",
-    [S_OPEN_DASHBOARD] = L"Open Dashboard",
-    [S_WEBUI_ENABLE] = L"Enable Built-in Dashboard",
-    [S_WEBUI_UPDATE] = L"Update Built-in Dashboard",
-    [S_WEBUI_DOWNLOADING] = L"Downloading dashboard…",
-    [S_WEBUI_READY] = L"Built-in dashboard is ready",
-    [S_WEBUI_FAILED] = L"Dashboard download failed",
-    [S_WEBUI_NO_INDEX] = L"No index.html found in the downloaded archive.",
-    [S_WEBUI_OLD_CORE] = L"This core does not support -ext-ui / -ext-ctl. Please update mihomo.",
     [S_PROFILES] = L"Profiles",
     [S_NO_PROFILES] = L"(no profiles)",
     [S_UPDATE_SUBS] = L"Update Subscriptions Now",
@@ -157,18 +111,15 @@ static const wchar_t *const kStrEn[S_COUNT] = {
     [S_STOP] = L"Stop Core",
     [S_LOG] = L"View Core Log",
     [S_SETTINGS] = L"Edit Settings",
-    [S_AUTOSTART] = L"Start with Windows",
     [S_EXIT] = L"Exit",
     [S_ERROR] = L"Error",
-    [S_ERR_NO_CORE] = L"Clash core not found. Put mihomo.exe into the core folder of the data folder (menu \"Open Data Folder\"), or set Core in the settings.",
+    [S_ERR_NO_CORE] = L"Mihomo core not found. Put mihomo-windows-*.exe next to the program or add its directory to PATH.",
     [S_ERR_NO_PROFILE] = L"No profile. Add a subscription or drop a YAML config into the profiles folder.",
     [S_ERR_PROFILE_MISSING] = L"Profile not found: %ls",
     [S_ERR_START] = L"Failed to start the core",
     [S_CORE_EXITED] = L"Core exited (code %lu)",
     [S_APPLIED] = L"Profile loaded",
     [S_APPLY_FAILED] = L"Profile not loaded",
-    [S_NO_PORT] = L"The profile has no mixed-port or port, so the system proxy cannot be set.",
-    [S_NO_UI] = L"No dashboard available. Enable the built-in dashboard from the Dashboard menu, or set external-controller and external-ui in the profile.",
     [S_SUB_FAILED] = L"Subscription update failed: %ls",
     [S_SUB_DONE] = L"Subscriptions updated",
     [S_SUB_DONE_FMT] = L"%d succeeded, %d failed",
@@ -184,44 +135,18 @@ static const wchar_t *const kStrEn[S_COUNT] = {
     [S_BTN_OK] = L"OK",
     [S_BTN_CANCEL] = L"Cancel",
     [S_ERR_INPUT] = L"Enter a subscription URL starting with http:// or https://.",
-    [S_UPDATE_CORE] = L"Update Core",
-    [S_CORE_DOWNLOADING] = L"Downloading the mihomo core from GitHub…",
-    [S_CORE_READY] = L"Core ready: mihomo %ls",
-    [S_CORE_UPTODATE] = L"Core is up to date: mihomo %ls",
-    [S_CORE_DL_FAILED] = L"Core download failed",
-    [S_CORE_DL_HINT] = L"Set GitHubProxy in the settings, or put mihomo.exe into the core folder of the data folder yourself.",
-    [S_CORE_CUSTOM] = L"Core is set in the settings, so it is not updated automatically.",
-    [S_CORE_NO_EXE] = L"No core executable found in the archive.",
 };
 
 static const wchar_t kIniZh[] =
-    L"; Clash Mini Reloaded 设置。修改后无需重启，下次用到时生效。\r\n"
+    L"; Clash GUI 设置。修改后无需重启，下次用到时生效。\r\n"
     L"[General]\r\n"
     L"; 当前配置 (profiles 目录中的文件名)\r\n"
     L"Profile=\r\n"
-    L"; 内核路径，留空则在数据目录、程序目录及其 core 子目录中查找 mihomo*.exe / clash*.exe\r\n"
-    L"Core=\r\n"
-    L"; 找不到内核时自动从 GitHub (MetaCubeX/mihomo) 下载最新版：1 开，0 关\r\n"
-    L"CoreAutoDownload=1\r\n"
-    L"; GitHub 下载加速前缀，用于下载内核和内置面板，例如 https://ghfast.top/\r\n"
-    L"GitHubProxy=\r\n"
-    L"; 系统代理：1 开，0 关\r\n"
-    L"SystemProxy=0\r\n"
     L"; 订阅自动更新间隔 (小时)，0 表示不自动更新\r\n"
     L"UpdateInterval=12\r\n"
     L"; 下载订阅时使用的 User-Agent\r\n"
     L"UserAgent=clash.meta\r\n"
     L"\r\n"
-    L"; 内置控制面板：1 启用。首次启用时自动从下面的地址下载到数据目录的 ui 文件夹。\r\n"
-    L"WebUI=0\r\n"
-    L"; 内置面板的 zip 下载地址，例如换成 zashboard：\r\n"
-    L"; WebUIUrl=https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip\r\n"
-    L"WebUIUrl=" DEFAULT_WEBUI L"\r\n"
-    L"; 配置中没有 external-controller 时，内置面板使用的本地端口和密钥 (密钥留空自动生成)\r\n"
-    L"WebUIPort=9090\r\n"
-    L"WebUISecret=\r\n"
-    L"; 自定义“打开控制面板”的地址，留空则自动选择。可用占位符 {host} {port} {secret}\r\n"
-    L"Dashboard=\r\n"
     L"\r\n"
     L"[Subscriptions]\r\n"
     L"; 文件名=订阅链接，例如：\r\n"
@@ -230,33 +155,16 @@ static const wchar_t kIniZh[] =
     L"[Updated]\r\n";
 
 static const wchar_t kIniEn[] =
-    L"; Clash Mini Reloaded settings. Changes take effect the next time they are used; no restart needed.\r\n"
+    L"; Clash GUI settings. Changes take effect the next time they are used; no restart needed.\r\n"
     L"[General]\r\n"
     L"; Active profile (a file name in the profiles folder)\r\n"
     L"Profile=\r\n"
-    L"; Path to the core. Empty: look for mihomo*.exe / clash*.exe in the data folder, the program folder and their core subfolders\r\n"
-    L"Core=\r\n"
-    L"; Download the latest mihomo from GitHub (MetaCubeX/mihomo) when no core is found: 1 on, 0 off\r\n"
-    L"CoreAutoDownload=1\r\n"
-    L"; Prefix for GitHub downloads (core and built-in dashboard), e.g. a mirror like https://ghfast.top/\r\n"
-    L"GitHubProxy=\r\n"
-    L"; System proxy: 1 on, 0 off\r\n"
-    L"SystemProxy=0\r\n"
     L"; Subscription auto-update interval in hours, 0 disables\r\n"
     L"UpdateInterval=12\r\n"
     L"; User-Agent used to download subscriptions\r\n"
     L"UserAgent=clash.meta\r\n"
     L"\r\n"
-    L"; Built-in dashboard: 1 enables it. It is downloaded from WebUIUrl into the ui folder of the data folder the first time.\r\n"
-    L"WebUI=0\r\n"
-    L"; Dashboard zip URL, e.g. zashboard:\r\n"
-    L"; WebUIUrl=https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip\r\n"
-    L"WebUIUrl=" DEFAULT_WEBUI L"\r\n"
-    L"; Local port and secret for the built-in dashboard when the profile has no external-controller (empty secret: generated)\r\n"
-    L"WebUIPort=9090\r\n"
-    L"WebUISecret=\r\n"
     L"; Custom URL for \"Open Dashboard\"; empty picks automatically. Placeholders: {host} {port} {secret}\r\n"
-    L"Dashboard=\r\n"
     L"\r\n"
     L"[Subscriptions]\r\n"
     L"; file name=subscription URL, e.g.\r\n"
@@ -295,9 +203,8 @@ typedef struct {
 
 typedef struct {
     SubItem items[MAX_SUBS];
-    int count;
+    int count, proxyPort;
     wchar_t core[MAX_PATH], home[MAX_PATH], profilesDir[MAX_PATH], ua[256];
-    int proxyPort;
     HANDLE hJob;
 } UpdateJob;
 
@@ -306,26 +213,6 @@ typedef struct {
     BOOL ok;
     wchar_t msg[512];
 } SubResult;
-
-typedef struct {
-    wchar_t url[2048], ua[256], dataDir[MAX_PATH], uiDir[MAX_PATH];
-    int proxyPort;
-    HANDLE hJob;
-    BOOL enableAfter, ok;
-    wchar_t msg[512];
-} WebUIJob;
-
-typedef struct {
-    wchar_t ghproxy[512], ua[256], dataDir[MAX_PATH], arch[32];
-    wchar_t current[MAX_PATH];  /* core in use, "" if none: skip the download when it is already current */
-    wchar_t target[MAX_PATH];   /* where the new core goes */
-    wchar_t newExe[MAX_PATH];   /* downloaded core, moved over target by the UI thread */
-    int proxyPort;
-    HANDLE hJob;
-    BOOL manual;
-    int result;                 /* 0 failed, 1 downloaded, 2 already current */
-    wchar_t version[64], msg[512];
-} CoreJob;
 
 typedef struct {
     wchar_t file[MAX_PATH];
@@ -343,13 +230,11 @@ static HINSTANCE g_inst;
 static HWND g_hwnd;
 static UINT g_msgTaskbarCreated;
 static BOOL g_trayAdded;
-static HICON g_icons[3];            /* stopped, running, running + system proxy */
+static HICON g_icons[2];            /* stopped, running */
 
-static wchar_t g_exePath[MAX_PATH], g_selfName[MAX_PATH], g_exeDir[MAX_PATH], g_dataDir[MAX_PATH];
-static wchar_t g_ini[MAX_PATH], g_profilesDir[MAX_PATH], g_logPath[MAX_PATH], g_uiDir[MAX_PATH];
-static BOOL g_portable;
+static wchar_t g_exePath[MAX_PATH], g_exeDir[MAX_PATH];
+static wchar_t g_ini[MAX_PATH], g_profilesDir[MAX_PATH], g_logPath[MAX_PATH];
 static wchar_t g_profile[MAX_PATH];
-static BOOL g_sysProxyWanted;
 
 static HANDLE g_job;
 static HANDLE g_coreProc, g_coreWait;
@@ -362,16 +247,11 @@ static ULONGLONG g_capsMtime;
 static ConfigInfo g_running;        /* parsed from the config the core is running */
 static wchar_t g_pipe[128];         /* private controller pipe of the running core, "" if unsupported */
 static wchar_t g_ctrlHost[256], g_ctrlSecret[256];
-static int g_ctrlPort;              /* effective TCP controller (config or our -ext-ctl) */
-static BOOL g_uiServed;             /* the controller serves /ui/ */
-static int g_proxyApplied;          /* port we pointed the system proxy at, 0 = none */
-static BOOL g_noPortWarned;
+static int g_ctrlPort;              /* effective TCP controller (from the profile) */
 static ULONGLONG g_profileMtime;
 
 static BOOL g_applyBusy, g_applyPending;
 static BOOL g_updateBusy, g_updateManual;
-static BOOL g_webuiBusy, g_coreDlBusy;
-static ULONGLONG g_coreDlFailTick;
 static wchar_t g_activateAfterUpdate[MAX_PATH];
 static FailRec g_fails[MAX_FAILS];
 
@@ -460,13 +340,6 @@ static void Append(wchar_t *out, size_t n, size_t *len, const wchar_t *s)
 {
     while (*s && *len + 1 < n) out[(*len)++] = *s++;
     out[*len] = 0;
-}
-
-static BOOL WebUIInstalled(void)
-{
-    wchar_t p[MAX_PATH];
-    PathJoin(p, MAX_PATH, g_uiDir, L"index.html");
-    return FileExists(p);
 }
 
 /* Downloads url directly, falling back to the running core's proxy port. */
@@ -641,7 +514,7 @@ static HICON MakeIcon(DWORD rgb)
 
 static void FillTrayData(NOTIFYICONDATAW *nid)
 {
-    int state = !g_coreRunning ? 0 : g_proxyApplied ? 2 : 1;
+    int state = g_coreRunning ? 1 : 0;
     ZeroMemory(nid, sizeof *nid);
     nid->cbSize = sizeof *nid;
     nid->hWnd = g_hwnd;
@@ -721,61 +594,61 @@ static void EnsureProfileSelected(void)
     }
 }
 
-/* ------------------------------------------------------------------------ system proxy */
-
-static void SyncSystemProxy(void)
-{
-    int want = 0;
-    if (g_sysProxyWanted && g_coreRunning) {
-        want = ProxyPort(&g_running);
-        if (!want && !g_noPortWarned) {
-            g_noPortWarned = TRUE;
-            Notify(T(S_SYSPROXY), T(S_NO_PORT), TRUE);
-        }
-    }
-    if (want == g_proxyApplied) return;
-    SysProxy_Set(want);
-    g_proxyApplied = want;
-}
-
 /* ------------------------------------------------------------------------ core */
+
+static BOOL FindCoreInDir(const wchar_t *dir, wchar_t *out)
+{
+    static const wchar_t prefix[] = L"mihomo-windows-";
+    static const wchar_t pattern[] = L"mihomo-windows-*.exe";
+    wchar_t pat[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    size_t len = wcslen(dir);
+    BOOL found = FALSE;
+
+    if (!len || len + ARRAYSIZE(pattern) + 1 > MAX_PATH) return FALSE;
+    PathJoin(pat, ARRAYSIZE(pat), dir, pattern);
+    h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (_wcsnicmp(fd.cFileName, prefix, ARRAYSIZE(prefix) - 1) ||
+            !EndsWithI(fd.cFileName, L".exe") ||
+            len + wcslen(fd.cFileName) + 2 > MAX_PATH) continue;
+        PathJoin(out, MAX_PATH, dir, fd.cFileName);
+        found = TRUE;
+        break;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return found;
+}
 
 static BOOL FindCore(wchar_t *out)
 {
-    static const wchar_t *const patterns[] = { L"mihomo*.exe", L"clash*.exe" };
-    wchar_t cfg[MAX_PATH], dirs[4][MAX_PATH], pat[MAX_PATH];
-    int d, p, nd = 0;
+    wchar_t pathEnv[32768], *p, *next;
+    DWORD len;
 
-    IniGet(L"Core", L"", cfg, MAX_PATH);
-    if (cfg[0]) {
-        if (cfg[0] == L'\\' || (cfg[0] && cfg[1] == L':')) lstrcpynW(out, cfg, MAX_PATH);
-        else PathJoin(out, MAX_PATH, g_dataDir, cfg);
-        return FileExists(out);
-    }
-    PathJoin(dirs[nd++], MAX_PATH, g_dataDir, L"core");
-    lstrcpynW(dirs[nd++], g_dataDir, MAX_PATH);
-    if (_wcsicmp(g_dataDir, g_exeDir)) {
-        PathJoin(dirs[nd++], MAX_PATH, g_exeDir, L"core");
-        lstrcpynW(dirs[nd++], g_exeDir, MAX_PATH);
-    }
-    for (d = 0; d < nd; d++) {
-        for (p = 0; p < 2; p++) {
-            WIN32_FIND_DATAW fd;
-            HANDLE h;
-            PathJoin(pat, MAX_PATH, dirs[d], patterns[p]);
-            h = FindFirstFileW(pat, &fd);
-            if (h == INVALID_HANDLE_VALUE) continue;
-            do {
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                if (!_wcsicmp(fd.cFileName, g_selfName) && !_wcsicmp(dirs[d], g_exeDir)) continue;
-                PathJoin(out, MAX_PATH, dirs[d], fd.cFileName);
-                FindClose(h);
-                return TRUE;
-            } while (FindNextFileW(h, &fd));
-            FindClose(h);
+    out[0] = 0;
+    if (FindCoreInDir(g_exeDir, out)) return TRUE;
+    len = GetEnvironmentVariableW(L"PATH", pathEnv, ARRAYSIZE(pathEnv));
+    if (!len || len >= ARRAYSIZE(pathEnv)) return FALSE;
+    for (p = pathEnv; p; p = next) {
+        size_t n;
+        next = wcschr(p, L';');
+        if (next) *next++ = 0;
+        TrimW(p);
+        n = wcslen(p);
+        if (n >= 2 && p[0] == L'"' && p[n - 1] == L'"') {
+            p[n - 1] = 0;
+            ++p;
+            n -= 2;
+        }
+        /* Do not turn a relative or empty PATH entry into a search of the data directory. */
+        if ((n >= 3 && p[1] == L':' && (p[2] == L'\\' || p[2] == L'/')) ||
+            (n >= 2 && p[0] == L'\\' && p[1] == L'\\')) {
+            if (FindCoreInDir(p, out)) return TRUE;
         }
     }
-    out[0] = 0;
     return FALSE;
 }
 
@@ -783,60 +656,15 @@ static const CoreCaps *GetCaps(const wchar_t *exe)
 {
     ULONGLONG mt = FileMtime(exe);
     if (_wcsicmp(exe, g_capsExe) || mt != g_capsMtime) {
-        Core_GetCaps(exe, g_dataDir, g_job, &g_caps);
+        Core_GetCaps(exe, g_exeDir, g_job, &g_caps);
         lstrcpynW(g_capsExe, exe, MAX_PATH);
         g_capsMtime = mt;
     }
     return &g_caps;
 }
 
-static BOOL PortFree(int port)
-{
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    struct sockaddr_in a;
-    BOOL ok;
-    if (s == INVALID_SOCKET) return TRUE;
-    ZeroMemory(&a, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_port = htons((u_short)port);
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    ok = bind(s, (struct sockaddr *)&a, sizeof a) == 0;
-    closesocket(s);
-    return ok;
-}
-
-static int PickPort(int preferred)
-{
-    SOCKET s;
-    struct sockaddr_in a;
-    int len = sizeof a, port = 0;
-    if (preferred > 0 && preferred < 65536 && PortFree(preferred)) return preferred;
-    s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) return preferred;
-    ZeroMemory(&a, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(s, (struct sockaddr *)&a, sizeof a) == 0 && getsockname(s, (struct sockaddr *)&a, &len) == 0)
-        port = ntohs(a.sin_port);
-    closesocket(s);
-    return port ? port : preferred;
-}
-
-static void WebUISecret(wchar_t *out, size_t n)
-{
-    IniGet(L"WebUISecret", L"", out, (DWORD)n);
-    if (!out[0]) {
-        BYTE rnd[16];
-        int i;
-        BCryptGenRandom(NULL, rnd, sizeof rnd, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-        for (i = 0; i < 16 && (size_t)i * 2 + 2 < n; i++) Fmt(out + i * 2, 3, L"%02x", rnd[i]);
-        IniSet(L"WebUISecret", out);
-    }
-}
-
 /* Builds the launcher's command-line additions. The config file itself is never touched:
- * - a private named-pipe controller, used only for graceful reloads;
- * - when the built-in dashboard is on: -ext-ui, plus a local controller if the config has none. */
+ * a private named-pipe controller is used only for graceful reloads. */
 static void BuildCoreArgs(const ConfigInfo *cfg, const CoreCaps *caps, wchar_t *args, size_t n)
 {
     size_t len = 0;
@@ -847,195 +675,13 @@ static void BuildCoreArgs(const ConfigInfo *cfg, const CoreCaps *caps, wchar_t *
     lstrcpynW(g_ctrlHost, cfg->ctrlHost, ARRAYSIZE(g_ctrlHost));
     lstrcpynW(g_ctrlSecret, cfg->secret, ARRAYSIZE(g_ctrlSecret));
     g_ctrlPort = cfg->ctrlPort;
-    g_uiServed = cfg->ctrlPort > 0 && cfg->hasUI;
 
     if (caps->pipe) {
-        Fmt(g_pipe, ARRAYSIZE(g_pipe), L"\\\\.\\pipe\\ClashMiniReloaded-%lu-%lu",
+        Fmt(g_pipe, ARRAYSIZE(g_pipe), L"\\\\.\\pipe\\ClashWin32GUI-%lu-%lu",
             GetCurrentProcessId(), GetTickCount());
         Fmt(tmp, ARRAYSIZE(tmp), L" -ext-ctl-pipe \"%ls\"", g_pipe);
         Append(args, n, &len, tmp);
     }
-    if (IniGetInt(L"WebUI", 0) && WebUIInstalled() && caps->extUI) {
-        Fmt(tmp, ARRAYSIZE(tmp), L" -ext-ui \"%ls\"", g_uiDir);
-        Append(args, n, &len, tmp);
-        if (!cfg->ctrlPort && caps->extCtl) {
-            g_ctrlPort = PickPort(IniGetInt(L"WebUIPort", 9090));
-            lstrcpynW(g_ctrlHost, L"127.0.0.1", ARRAYSIZE(g_ctrlHost));
-            WebUISecret(g_ctrlSecret, ARRAYSIZE(g_ctrlSecret));
-            Fmt(tmp, ARRAYSIZE(tmp), L" -ext-ctl 127.0.0.1:%d -secret %ls", g_ctrlPort, g_ctrlSecret);
-            Append(args, n, &len, tmp);
-        }
-        g_uiServed = g_ctrlPort > 0;
-    }
-}
-
-/* ------------------------------------------------------------------------ core download */
-
-static void UserAgent(wchar_t *out, size_t n);
-
-/* Applies the GitHubProxy prefix (a download mirror) to github.com URLs. */
-static void GitHubUrl(const wchar_t *url, wchar_t *out, size_t n)
-{
-    wchar_t prefix[512];
-    IniGet(L"GitHubProxy", L"", prefix, ARRAYSIZE(prefix));
-    if (prefix[0] && !_wcsnicmp(url, L"https://github.com/", 19))
-        Fmt(out, n, L"%ls%ls", prefix, url);
-    else
-        lstrcpynW(out, url, (int)n);
-}
-
-static const wchar_t *CoreArch(void)
-{
-    typedef BOOL (WINAPI *IsWow64Process2Fn)(HANDLE, USHORT *, USHORT *);
-    IsWow64Process2Fn fn = (IsWow64Process2Fn)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "IsWow64Process2");
-    USHORT proc = 0, native = 0;
-    if (fn && fn(GetCurrentProcess(), &proc, &native) && native == IMAGE_FILE_MACHINE_ARM64) return L"arm64";
-    return L"amd64-compatible";   /* runs on every x64 CPU */
-}
-
-/* Finds the first .exe in dir or one level below it. */
-static BOOL FindExe(const wchar_t *dir, wchar_t *out, int depth)
-{
-    wchar_t pat[MAX_PATH], p[MAX_PATH];
-    WIN32_FIND_DATAW fd;
-    HANDLE h;
-    BOOL found = FALSE;
-    PathJoin(pat, MAX_PATH, dir, L"*");
-    h = FindFirstFileW(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
-    do {
-        if (fd.cFileName[0] == L'.') continue;
-        PathJoin(p, MAX_PATH, dir, fd.cFileName);
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && EndsWithI(fd.cFileName, L".exe")) {
-            lstrcpynW(out, p, MAX_PATH);
-            found = TRUE;
-        } else if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && depth > 0) {
-            found = FindExe(p, out, depth - 1);
-        }
-    } while (!found && FindNextFileW(h, &fd));
-    FindClose(h);
-    return found;
-}
-
-static int DownloadCore(CoreJob *j)
-{
-    wchar_t url[1024], gh[1024], zip[MAX_PATH], tmp[MAX_PATH], exe[MAX_PATH], sys[MAX_PATH], cmd[4 * MAX_PATH];
-    wchar_t *msg = j->msg;
-    int msgLen = ARRAYSIZE(j->msg), i = 0;
-    char ver[64], *out = NULL;
-    const char *s;
-    DWORD code = 1;
-    HttpBuf b;
-    BOOL ok;
-
-    /* the latest release publishes its tag in version.txt, so no GitHub API (and no rate limit) is needed */
-    GitHubUrl(MIHOMO_RELEASES L"/latest/download/version.txt", gh, ARRAYSIZE(gh));
-    if (!DownloadUrl(gh, j->ua, j->proxyPort, &b, msg, msgLen)) return 0;
-    for (s = b.data; *s == ' ' || *s == '\r' || *s == '\n' || *s == '\t'; s++) {}
-    while (i < 63 && ((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') || *s == '.' || *s == '-'))
-        ver[i++] = *s++;
-    ver[i] = 0;
-    HttpBuf_Free(&b);
-    if (ver[0] != 'v' || i < 2) {
-        lstrcpynW(msg, L"unexpected version.txt", msgLen);
-        return 0;
-    }
-    Utf8ToWide(ver, j->version, ARRAYSIZE(j->version));
-
-    if (j->current[0]) {   /* `core -v` prints e.g. "Mihomo Meta v1.19.34 windows amd64 ..." */
-        wchar_t err[128];
-        Fmt(cmd, ARRAYSIZE(cmd), L"\"%ls\" -v", j->current);
-        if (Run_Capture(cmd, j->dataDir, j->hJob, 15000, &code, &out, err, ARRAYSIZE(err)) && out) {
-            char needle[80];
-            sprintf(needle, "%s ", ver);
-            ok = strstr(out, needle) != NULL;
-            free(out);
-            out = NULL;
-            if (ok) return 2;
-        }
-        free(out);
-        out = NULL;
-    }
-
-    Fmt(url, ARRAYSIZE(url), MIHOMO_RELEASES L"/download/%ls/mihomo-windows-%ls-%ls.zip", j->version, j->arch, j->version);
-    GitHubUrl(url, gh, ARRAYSIZE(gh));
-    if (!DownloadUrl(gh, j->ua, j->proxyPort, &b, msg, msgLen)) return 0;
-    PathJoin(zip, MAX_PATH, j->dataDir, L"core.zip.download");
-    PathJoin(tmp, MAX_PATH, j->dataDir, L"core.download");
-    ok = WriteWholeFile(zip, b.data, b.size, msg, msgLen);
-    HttpBuf_Free(&b);
-    if (!ok) return 0;
-
-    RemoveTree(tmp);
-    CreateDirectoryW(tmp, NULL);
-    GetSystemDirectoryW(sys, MAX_PATH);
-    Fmt(cmd, ARRAYSIZE(cmd), L"\"%ls\\tar.exe\" -xf \"%ls\" -C \"%ls\"", sys, zip, tmp);
-    ok = Run_Capture(cmd, j->dataDir, j->hJob, 120000, &code, &out, msg, msgLen);
-    DeleteFileW(zip);
-    if (ok && code != 0) {
-        ExtractCoreError(out, msg, msgLen);
-        if (!msg[0]) Fmt(msg, msgLen, L"tar exit code %lu", code);
-        ok = FALSE;
-    }
-    free(out);
-    if (ok && !FindExe(tmp, exe, 1)) {
-        lstrcpynW(msg, T(S_CORE_NO_EXE), msgLen);
-        ok = FALSE;
-    }
-    if (ok) {
-        Fmt(j->newExe, MAX_PATH, L"%ls.new", j->target);
-        if (!MoveFileExW(exe, j->newExe, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
-            FormatWinErr(msg, msgLen, GetLastError(), NULL);
-            ok = FALSE;
-        }
-    }
-    RemoveTree(tmp);
-    return ok ? 1 : 0;
-}
-
-static DWORD WINAPI CoreDownloadThread(LPVOID param)
-{
-    CoreJob *j = (CoreJob *)param;
-    j->result = DownloadCore(j);
-    if (!PostMessageW(g_hwnd, WM_APP_CORE_DL_DONE, 0, (LPARAM)j)) free(j);
-    return 0;
-}
-
-/* manual: "Update Core" from the menu; otherwise the core is fetched because none was found. */
-static void StartCoreDownload(BOOL manual)
-{
-    wchar_t cfg[MAX_PATH], coreDir[MAX_PATH];
-    CoreJob *j;
-    HANDLE t;
-
-    if (g_coreDlBusy) return;
-    IniGet(L"Core", L"", cfg, MAX_PATH);
-    if (cfg[0]) {
-        if (manual) Notify(T(S_UPDATE_CORE), T(S_CORE_CUSTOM), FALSE);
-        return;
-    }
-    j = (CoreJob *)calloc(1, sizeof *j);
-    if (!j) return;
-    PathJoin(coreDir, MAX_PATH, g_dataDir, L"core");
-    CreateDirectoryW(coreDir, NULL);
-    /* replace the core we use when it lives in <data>\core; otherwise drop mihomo.exe there,
-     * which FindCore prefers over copies elsewhere */
-    if (FindCore(j->current) && !_wcsnicmp(j->current, coreDir, wcslen(coreDir)) &&
-        j->current[wcslen(coreDir)] == L'\\')
-        lstrcpynW(j->target, j->current, MAX_PATH);
-    else
-        PathJoin(j->target, MAX_PATH, coreDir, L"mihomo.exe");
-    lstrcpynW(j->dataDir, g_dataDir, MAX_PATH);
-    lstrcpynW(j->arch, CoreArch(), ARRAYSIZE(j->arch));
-    UserAgent(j->ua, ARRAYSIZE(j->ua));
-    j->proxyPort = g_coreRunning ? ProxyPort(&g_running) : 0;
-    j->hJob = g_job;
-    j->manual = manual;
-    t = CreateThread(NULL, 0, CoreDownloadThread, j, 0, NULL);
-    if (!t) { free(j); return; }
-    CloseHandle(t);
-    g_coreDlBusy = TRUE;
-    Notify(APP_TITLE, T(S_CORE_DOWNLOADING), FALSE);
 }
 
 static VOID CALLBACK OnCoreExitCb(PVOID ctx, BOOLEAN timedOut)
@@ -1050,15 +696,7 @@ static BOOL StartCore(BOOL quiet)
 
     if (g_coreProc) return TRUE;
     if (!FindCore(g_coreExe)) {
-        wchar_t cfg[MAX_PATH];
-        IniGet(L"Core", L"", cfg, MAX_PATH);
-        if (!cfg[0] && IniGetInt(L"CoreAutoDownload", 1)) {
-            /* fetch mihomo once, then start; failed attempts are retried after a while, not in a loop */
-            if (!g_coreDlBusy && (!g_coreDlFailTick || GetTickCount64() - g_coreDlFailTick >= CORE_RETRY_MS))
-                StartCoreDownload(FALSE);
-        } else if (!quiet) {
-            Notify(T(S_ERROR), T(S_ERR_NO_CORE), TRUE);
-        }
+        if (!quiet) Notify(T(S_ERROR), T(S_ERR_NO_CORE), TRUE);
         return FALSE;
     }
     if (!g_profile[0]) {
@@ -1075,7 +713,7 @@ static BOOL StartCore(BOOL quiet)
     }
     ParseConfig(path, &g_running);
     BuildCoreArgs(&g_running, GetCaps(g_coreExe), args, ARRAYSIZE(args));
-    if (!Core_Start(g_coreExe, g_dataDir, path, args, g_logPath, g_job, &g_coreProc, err, ARRAYSIZE(err))) {
+    if (!Core_Start(g_coreExe, g_exeDir, path, args, g_logPath, g_job, &g_coreProc, err, ARRAYSIZE(err))) {
         g_coreProc = NULL;
         Notify(T(S_ERR_START), err, TRUE);
         return FALSE;
@@ -1086,8 +724,6 @@ static BOOL StartCore(BOOL quiet)
         g_coreWait = NULL;
     g_coreRunning = TRUE;
     g_profileMtime = FileMtime(path);
-    g_noPortWarned = FALSE;
-    SyncSystemProxy();
     UpdateTray();
     return TRUE;
 }
@@ -1107,55 +743,6 @@ static void StopCore(void)
     CloseHandle(p);
 }
 
-static void RestartCoreIfRunning(void)
-{
-    if (!g_coreRunning) return;
-    StopCore();
-    StartCore(FALSE);
-    SyncSystemProxy();
-    UpdateTray();
-}
-
-static void OnCoreDownloadDone(CoreJob *j)
-{
-    wchar_t msg[512];
-    g_coreDlBusy = FALSE;
-    if (j->result == 1) {
-        BOOL wasRunning = g_coreRunning;
-        if (wasRunning) StopCore();
-        if (MoveFileExW(j->newExe, j->target, MOVEFILE_REPLACE_EXISTING)) {
-            g_coreDlFailTick = 0;
-            Fmt(msg, ARRAYSIZE(msg), T(S_CORE_READY), j->version);
-            Notify(APP_TITLE, msg, FALSE);
-            if (wasRunning) {
-                StartCore(FALSE);
-            } else if (!j->manual && !g_userStopped && g_profile[0]) {
-                wchar_t path[MAX_PATH];
-                ProfilePath(path);
-                if (FileExists(path)) StartCore(FALSE);
-            }
-        } else {
-            FormatWinErr(msg, ARRAYSIZE(msg), GetLastError(), NULL);
-            DeleteFileW(j->newExe);
-            Notify(T(S_CORE_DL_FAILED), msg, TRUE);
-            if (wasRunning) StartCore(FALSE);
-        }
-    } else if (j->result == 2) {
-        g_coreDlFailTick = 0;
-        if (j->manual) {
-            Fmt(msg, ARRAYSIZE(msg), T(S_CORE_UPTODATE), j->version);
-            Notify(APP_TITLE, msg, FALSE);
-        }
-    } else {
-        g_coreDlFailTick = GetTickCount64();
-        Fmt(msg, ARRAYSIZE(msg), L"%ls\n%ls", j->msg, T(S_CORE_DL_HINT));
-        Notify(T(S_CORE_DL_FAILED), msg, TRUE);
-    }
-    SyncSystemProxy();
-    UpdateTray();
-    free(j);
-}
-
 static void OnCoreExit(DWORD gen)
 {
     DWORD code = 0;
@@ -1171,7 +758,6 @@ static void OnCoreExit(DWORD gen)
     CloseHandle(g_coreProc);
     g_coreProc = NULL;
     g_coreRunning = FALSE;
-    SyncSystemProxy();
     UpdateTray();
 
     log = ReadFileTail(g_logPath, 65536, NULL);
@@ -1223,7 +809,7 @@ static void ApplyProfile(BOOL startIfStopped)
     if (!j) return;
     ParseConfig(path, &next);
     lstrcpynW(j->core, g_coreExe, MAX_PATH);
-    lstrcpynW(j->home, g_dataDir, MAX_PATH);
+    lstrcpynW(j->home, g_exeDir, MAX_PATH);
     lstrcpynW(j->config, path, MAX_PATH);
     lstrcpynW(j->pipe, g_pipe, ARRAYSIZE(j->pipe));
     j->forceRestart = ControllerChanged(&next, &g_running);
@@ -1248,8 +834,6 @@ static void OnApplyDone(ApplyJob *j)
         }
     } else if (j->result == APPLY_RELOADED) {
         if (g_coreRunning) ParseConfig(j->config, &g_running);
-        g_noPortWarned = FALSE;
-        SyncSystemProxy();
         Notify(T(S_APPLIED), name, FALSE);
     } else {
         Fmt(title, ARRAYSIZE(title), L"%ls: %ls", T(S_APPLY_FAILED), name);
@@ -1398,11 +982,12 @@ static void CheckUpdates(BOOL manual, const wchar_t *only)
         if (manual && !total) Notify(APP_TITLE, T(S_NO_SUBS), FALSE);
         return;
     }
-    FindCore(job->core);
-    lstrcpynW(job->home, g_dataDir, MAX_PATH);
+    if (g_coreRunning) lstrcpynW(job->core, g_coreExe, MAX_PATH);
+    else FindCore(job->core);
+    job->proxyPort = g_coreRunning ? ProxyPort(&g_running) : 0;
+    lstrcpynW(job->home, g_exeDir, MAX_PATH);
     lstrcpynW(job->profilesDir, g_profilesDir, MAX_PATH);
     UserAgent(job->ua, ARRAYSIZE(job->ua));
-    job->proxyPort = g_coreRunning ? ProxyPort(&g_running) : 0;
     job->hJob = g_job;
 
     t = CreateThread(NULL, 0, UpdateThread, job, 0, NULL);
@@ -1454,150 +1039,6 @@ static void OnUpdateDone(int ok, int fail)
     ProfilePath(path);
     if (!g_coreRunning && !g_userStopped && g_profile[0] && FileExists(path)) StartCore(FALSE);
     UpdateTray();
-}
-
-/* ------------------------------------------------------------------------ built-in dashboard */
-
-/* Finds the folder holding index.html: the extract root or one level below it. */
-static BOOL FindIndexRoot(const wchar_t *dir, wchar_t *out)
-{
-    wchar_t p[MAX_PATH], pat[MAX_PATH];
-    WIN32_FIND_DATAW fd;
-    HANDLE h;
-    PathJoin(p, MAX_PATH, dir, L"index.html");
-    if (FileExists(p)) { lstrcpynW(out, dir, MAX_PATH); return TRUE; }
-    PathJoin(pat, MAX_PATH, dir, L"*");
-    h = FindFirstFileW(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
-    do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
-        PathJoin(out, MAX_PATH, dir, fd.cFileName);
-        PathJoin(p, MAX_PATH, out, L"index.html");
-        if (FileExists(p)) { FindClose(h); return TRUE; }
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    return FALSE;
-}
-
-static BOOL InstallWebUI(WebUIJob *j)
-{
-    wchar_t zip[MAX_PATH], tmp[MAX_PATH], old[MAX_PATH], root[MAX_PATH], sys[MAX_PATH], cmd[4 * MAX_PATH];
-    wchar_t *msg = j->msg;
-    int msgLen = ARRAYSIZE(j->msg);
-    char *out = NULL;
-    DWORD code = 1;
-    HttpBuf b;
-    BOOL ok;
-
-    if (!DownloadUrl(j->url, j->ua, j->proxyPort, &b, msg, msgLen)) return FALSE;
-    PathJoin(zip, MAX_PATH, j->dataDir, L"ui.zip.download");
-    PathJoin(tmp, MAX_PATH, j->dataDir, L"ui.download");
-    PathJoin(old, MAX_PATH, j->dataDir, L"ui.old");
-    ok = WriteWholeFile(zip, b.data, b.size, msg, msgLen);
-    HttpBuf_Free(&b);
-    if (!ok) return FALSE;
-
-    RemoveTree(tmp);
-    CreateDirectoryW(tmp, NULL);
-    /* tar.exe (bsdtar) ships with Windows 10 1803+ and reads zip archives */
-    GetSystemDirectoryW(sys, MAX_PATH);
-    Fmt(cmd, ARRAYSIZE(cmd), L"\"%ls\\tar.exe\" -xf \"%ls\" -C \"%ls\"", sys, zip, tmp);
-    ok = Run_Capture(cmd, j->dataDir, j->hJob, 120000, &code, &out, msg, msgLen);
-    DeleteFileW(zip);
-    if (ok && code != 0) {
-        ExtractCoreError(out, msg, msgLen);
-        if (!msg[0]) Fmt(msg, msgLen, L"tar exit code %lu", code);
-        ok = FALSE;
-    }
-    free(out);
-    if (ok && !FindIndexRoot(tmp, root)) {
-        lstrcpynW(msg, T(S_WEBUI_NO_INDEX), msgLen);
-        ok = FALSE;
-    }
-    if (ok) {
-        RemoveTree(old);
-        if (DirExists(j->uiDir) && !MoveFileExW(j->uiDir, old, 0)) {
-            FormatWinErr(msg, msgLen, GetLastError(), NULL);
-            ok = FALSE;
-        } else if (!MoveFileExW(root, j->uiDir, 0)) {
-            FormatWinErr(msg, msgLen, GetLastError(), NULL);
-            MoveFileExW(old, j->uiDir, 0);
-            ok = FALSE;
-        }
-        RemoveTree(old);
-    }
-    RemoveTree(tmp);
-    return ok;
-}
-
-static DWORD WINAPI WebUIThread(LPVOID param)
-{
-    WebUIJob *j = (WebUIJob *)param;
-    j->ok = InstallWebUI(j);
-    if (!PostMessageW(g_hwnd, WM_APP_WEBUI_DONE, 0, (LPARAM)j)) free(j);
-    return 0;
-}
-
-static void StartWebUIDownload(BOOL enableAfter)
-{
-    WebUIJob *j;
-    HANDLE t;
-    if (g_webuiBusy) return;
-    j = (WebUIJob *)calloc(1, sizeof *j);
-    if (!j) return;
-    {
-        wchar_t url[2048];
-        IniGet(L"WebUIUrl", DEFAULT_WEBUI, url, ARRAYSIZE(url));
-        if (!url[0]) lstrcpynW(url, DEFAULT_WEBUI, ARRAYSIZE(url));
-        GitHubUrl(url, j->url, ARRAYSIZE(j->url));
-    }
-    UserAgent(j->ua, ARRAYSIZE(j->ua));
-    lstrcpynW(j->dataDir, g_dataDir, MAX_PATH);
-    lstrcpynW(j->uiDir, g_uiDir, MAX_PATH);
-    j->proxyPort = g_coreRunning ? ProxyPort(&g_running) : 0;
-    j->hJob = g_job;
-    j->enableAfter = enableAfter;
-    t = CreateThread(NULL, 0, WebUIThread, j, 0, NULL);
-    if (!t) { free(j); return; }
-    CloseHandle(t);
-    g_webuiBusy = TRUE;
-    Notify(T(S_DASHBOARD), T(S_WEBUI_DOWNLOADING), FALSE);
-}
-
-static void EnableWebUI(void)
-{
-    IniSet(L"WebUI", L"1");
-    if (g_coreRunning) RestartCoreIfRunning();
-    else if (!g_userStopped) StartCore(FALSE);
-    if (g_coreRunning) SetTimer(g_hwnd, TIMER_OPEN_UI, 1500, NULL);
-}
-
-static void ToggleWebUI(void)
-{
-    wchar_t exe[MAX_PATH];
-    if (IniGetInt(L"WebUI", 0)) {
-        IniSet(L"WebUI", L"0");
-        RestartCoreIfRunning();
-        return;
-    }
-    if (FindCore(exe) && !GetCaps(exe)->extUI) {
-        Notify(T(S_DASHBOARD), T(S_WEBUI_OLD_CORE), TRUE);
-        return;
-    }
-    if (WebUIInstalled()) EnableWebUI();
-    else StartWebUIDownload(TRUE);
-}
-
-static void OnWebUIDone(WebUIJob *j)
-{
-    g_webuiBusy = FALSE;
-    if (j->ok) {
-        Notify(T(S_DASHBOARD), T(S_WEBUI_READY), FALSE);
-        if (j->enableAfter) EnableWebUI();
-    } else {
-        Notify(T(S_WEBUI_FAILED), j->msg, TRUE);
-    }
-    free(j);
 }
 
 /* ------------------------------------------------------------------------ add-subscription dialog */
@@ -1694,117 +1135,6 @@ static void AddSubscription(void)
     free(d);
 }
 
-/* ------------------------------------------------------------------------ dashboard */
-
-static void UrlEncode(const wchar_t *s, wchar_t *out, size_t n)
-{
-    char *u = WideToUtf8(s);
-    const unsigned char *p;
-    size_t o = 0;
-    out[0] = 0;
-    if (!u) return;
-    for (p = (const unsigned char *)u; *p && o + 4 < n; p++) {
-        if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') ||
-            *p == '-' || *p == '_' || *p == '.' || *p == '~') {
-            out[o++] = *p;
-        } else {
-            Fmt(out + o, 4, L"%%%02X", *p);
-            o += 3;
-        }
-    }
-    out[o] = 0;
-    free(u);
-}
-
-static void ExpandUrl(const wchar_t *tpl, const wchar_t *host, int port, const wchar_t *secret,
-                      wchar_t *url, size_t n)
-{
-    size_t len = 0;
-    wchar_t tmp[768];
-    url[0] = 0;
-    while (*tpl) {
-        if (!wcsncmp(tpl, L"{host}", 6)) {
-            Append(url, n, &len, host[0] ? host : L"127.0.0.1");
-            tpl += 6;
-        } else if (!wcsncmp(tpl, L"{port}", 6)) {
-            Fmt(tmp, ARRAYSIZE(tmp), L"%d", port);
-            Append(url, n, &len, tmp);
-            tpl += 6;
-        } else if (!wcsncmp(tpl, L"{secret}", 8)) {
-            UrlEncode(secret, tmp, ARRAYSIZE(tmp));
-            Append(url, n, &len, tmp);
-            tpl += 8;
-        } else {
-            wchar_t c[2] = { *tpl++, 0 };
-            Append(url, n, &len, c);
-        }
-    }
-}
-
-static void OpenDashboard(void)
-{
-    wchar_t tpl[2048], url[4096], path[MAX_PATH], host[256], secret[256];
-    int port;
-    BOOL served;
-
-    if (g_coreRunning) {
-        lstrcpynW(host, g_ctrlHost, ARRAYSIZE(host));
-        lstrcpynW(secret, g_ctrlSecret, ARRAYSIZE(secret));
-        port = g_ctrlPort;
-        served = g_uiServed;
-    } else {
-        ConfigInfo ci;
-        ProfilePath(path);
-        ParseConfig(path, &ci);
-        lstrcpynW(host, ci.ctrlHost, ARRAYSIZE(host));
-        lstrcpynW(secret, ci.secret, ARRAYSIZE(secret));
-        port = ci.ctrlPort;
-        served = ci.ctrlPort > 0 && ci.hasUI;
-    }
-    if (wcschr(host, L':')) {   /* IPv6 literal */
-        wchar_t h[260];
-        Fmt(h, ARRAYSIZE(h), L"[%ls]", host);
-        lstrcpynW(host, h, ARRAYSIZE(host));
-    }
-
-    IniGet(L"Dashboard", L"", tpl, ARRAYSIZE(tpl));
-    if (!tpl[0]) {
-        if (served && IniGetInt(L"WebUI", 0)) lstrcpynW(tpl, WEBUI_OPEN_TPL, ARRAYSIZE(tpl));
-        else if (served)                       lstrcpynW(tpl, L"http://{host}:{port}/ui/", ARRAYSIZE(tpl));
-        else {
-            Notify(T(S_DASHBOARD), T(S_NO_UI), TRUE);
-            return;
-        }
-    }
-    ExpandUrl(tpl, host, port, secret, url, ARRAYSIZE(url));
-    if (_wcsnicmp(url, L"http://", 7) && _wcsnicmp(url, L"https://", 8)) return;
-    ShellExecuteW(NULL, L"open", url, NULL, NULL, SW_SHOWNORMAL);
-}
-
-/* ------------------------------------------------------------------------ autostart */
-
-static BOOL IsAutostart(void)
-{
-    wchar_t v[MAX_PATH * 2], want[MAX_PATH + 4];
-    DWORD cb = sizeof v;
-    if (RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, NULL, v, &cb) != ERROR_SUCCESS)
-        return FALSE;
-    Fmt(want, ARRAYSIZE(want), L"\"%ls\"", g_exePath);
-    return !_wcsicmp(v, want);
-}
-
-static void SetAutostart(BOOL on)
-{
-    if (on) {
-        wchar_t v[MAX_PATH + 4];
-        Fmt(v, ARRAYSIZE(v), L"\"%ls\"", g_exePath);
-        RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, REG_SZ, v,
-                        (DWORD)((wcslen(v) + 1) * sizeof(wchar_t)));
-    } else {
-        RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
-    }
-}
-
 /* ------------------------------------------------------------------------ menu */
 
 static void Shutdown(void)
@@ -1813,10 +1143,6 @@ static void Shutdown(void)
     if (done) return;
     done = TRUE;
     StopCore();
-    if (g_proxyApplied) {
-        SysProxy_Set(0);
-        g_proxyApplied = 0;
-    }
     TrayRemove();
 }
 
@@ -1824,22 +1150,6 @@ static void OnCommand(UINT id)
 {
     wchar_t path[MAX_PATH];
     switch (id) {
-    case ID_SYSPROXY:
-        g_sysProxyWanted = !g_sysProxyWanted;
-        IniSet(L"SystemProxy", g_sysProxyWanted ? L"1" : L"0");
-        g_noPortWarned = FALSE;
-        SyncSystemProxy();
-        UpdateTray();
-        break;
-    case ID_DASHBOARD:
-        OpenDashboard();
-        break;
-    case ID_WEBUI_ENABLE:
-        ToggleWebUI();
-        break;
-    case ID_WEBUI_UPDATE:
-        StartWebUIDownload(FALSE);
-        break;
     case ID_UPDATE_SUBS:
         CheckUpdates(TRUE, NULL);
         break;
@@ -1854,24 +1164,18 @@ static void OnCommand(UINT id)
         ShellExecuteW(NULL, L"open", g_profilesDir, NULL, NULL, SW_SHOWNORMAL);
         break;
     case ID_OPEN_DATA:
-        ShellExecuteW(NULL, L"open", g_dataDir, NULL, NULL, SW_SHOWNORMAL);
-        break;
-    case ID_UPDATE_CORE:
-        StartCoreDownload(TRUE);
+        ShellExecuteW(NULL, L"open", g_exeDir, NULL, NULL, SW_SHOWNORMAL);
         break;
     case ID_START:
     case ID_RESTART:
         g_userStopped = FALSE;
-        g_coreDlFailTick = 0;   /* an explicit start may retry a failed core download right away */
         StopCore();
         StartCore(FALSE);
-        SyncSystemProxy();
         UpdateTray();
         break;
     case ID_STOP:
         g_userStopped = TRUE;
         StopCore();
-        SyncSystemProxy();
         UpdateTray();
         break;
     case ID_LOG:
@@ -1880,9 +1184,6 @@ static void OnCommand(UINT id)
         break;
     case ID_SETTINGS:
         EditFile(g_ini);
-        break;
-    case ID_AUTOSTART:
-        SetAutostart(!IsAutostart());
         break;
     case ID_EXIT:
         DestroyWindow(g_hwnd);
@@ -1898,10 +1199,9 @@ static void OnCommand(UINT id)
 
 static void ShowMenu(void)
 {
-    HMENU m = CreatePopupMenu(), pm = CreatePopupMenu(), dm = CreatePopupMenu();
+    HMENU m = CreatePopupMenu(), pm = CreatePopupMenu();
     wchar_t buf[MAX_PATH + 64], text[2 * MAX_PATH + 128];
     int n, i, checked = -1;
-    BOOL webui = IniGetInt(L"WebUI", 0) != 0;
     POINT pt;
     UINT cmd;
 
@@ -1909,19 +1209,6 @@ static void ShowMenu(void)
         g_profile[0] ? g_profile : L"-");
     MenuText(buf, text, ARRAYSIZE(text));
     AppendMenuW(m, MF_STRING | MF_GRAYED, ID_STATUS, text);
-    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING | (g_sysProxyWanted ? MF_CHECKED : 0), ID_SYSPROXY, T(S_SYSPROXY));
-
-    AppendMenuW(dm, MF_STRING, ID_DASHBOARD, T(S_OPEN_DASHBOARD));
-    AppendMenuW(dm, MF_SEPARATOR, 0, NULL);
-    if (g_webuiBusy) {
-        AppendMenuW(dm, MF_STRING | MF_GRAYED, 0, T(S_WEBUI_DOWNLOADING));
-    } else {
-        AppendMenuW(dm, MF_STRING | (webui ? MF_CHECKED : 0), ID_WEBUI_ENABLE, T(S_WEBUI_ENABLE));
-        if (WebUIInstalled()) AppendMenuW(dm, MF_STRING, ID_WEBUI_UPDATE, T(S_WEBUI_UPDATE));
-    }
-    SetMenuDefaultItem(dm, ID_DASHBOARD, FALSE);
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)dm, T(S_DASHBOARD));
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
 
     n = ListProfiles();
@@ -1948,12 +1235,9 @@ static void ShowMenu(void)
     } else {
         AppendMenuW(m, MF_STRING, ID_START, T(S_START));
     }
-    AppendMenuW(m, MF_STRING | (g_coreDlBusy ? MF_GRAYED : 0), ID_UPDATE_CORE,
-                g_coreDlBusy ? T(S_CORE_DOWNLOADING) : T(S_UPDATE_CORE));
     AppendMenuW(m, MF_STRING, ID_LOG, T(S_LOG));
     AppendMenuW(m, MF_STRING, ID_SETTINGS, T(S_SETTINGS));
     AppendMenuW(m, MF_STRING, ID_OPEN_DATA, T(S_OPEN_DATA));
-    AppendMenuW(m, MF_STRING | (IsAutostart() ? MF_CHECKED : 0), ID_AUTOSTART, T(S_AUTOSTART));
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, ID_EXIT, T(S_EXIT));
 
@@ -2007,9 +1291,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             }
         } else if (wp == TIMER_TRAY) {
             if (TrayAdd()) KillTimer(h, TIMER_TRAY);
-        } else if (wp == TIMER_OPEN_UI) {
-            KillTimer(h, TIMER_OPEN_UI);
-            OpenDashboard();
         }
         return 0;
     case WM_APP_CORE_EXIT:
@@ -2023,12 +1304,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     case WM_APP_UPDATE_DONE:
         OnUpdateDone((int)wp, (int)lp);
-        return 0;
-    case WM_APP_WEBUI_DONE:
-        OnWebUIDone((WebUIJob *)lp);
-        return 0;
-    case WM_APP_CORE_DL_DONE:
-        OnCoreDownloadDone((CoreJob *)lp);
         return 0;
     case WM_APP_DIR_CHANGED:
         SetTimer(h, TIMER_DEBOUNCE, 800, NULL);
@@ -2070,39 +1345,21 @@ static void EnsureIni(void)
     CloseHandle(h);
 }
 
-/* Portable when a "portable" marker (or a ClashMini.ini) sits next to the exe;
- * otherwise data lives in %LOCALAPPDATA%\ClashMiniReloaded, so an installed copy works from Program Files. */
+/* Keep all application data next to the executable. */
 static void InitPaths(void)
 {
-    wchar_t *slash, p[MAX_PATH], base[MAX_PATH];
-    DWORD n;
+    wchar_t *slash, p[MAX_PATH];
 
     GetModuleFileNameW(NULL, g_exePath, MAX_PATH);
     lstrcpynW(g_exeDir, g_exePath, MAX_PATH);
     slash = wcsrchr(g_exeDir, L'\\');
-    if (slash) {
-        lstrcpynW(g_selfName, slash + 1, MAX_PATH);
-        *slash = 0;
-    }
-    PathJoin(p, MAX_PATH, g_exeDir, L"portable");
-    g_portable = FileExists(p);
-    PathJoin(p, MAX_PATH, g_exeDir, L"ClashMini.ini");
-    g_portable = g_portable || FileExists(p);
-
-    n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
-    if (g_portable || !n || n >= MAX_PATH) {
-        lstrcpynW(g_dataDir, g_exeDir, MAX_PATH);
-    } else {
-        PathJoin(g_dataDir, MAX_PATH, base, L"ClashMiniReloaded");
-        CreateDirectoryW(g_dataDir, NULL);
-    }
-    PathJoin(g_ini, MAX_PATH, g_dataDir, L"ClashMini.ini");
-    PathJoin(g_profilesDir, MAX_PATH, g_dataDir, L"profiles");
-    PathJoin(g_uiDir, MAX_PATH, g_dataDir, L"ui");
-    PathJoin(p, MAX_PATH, g_dataDir, L"logs");
+    if (slash) slash[slash == g_exeDir + 2 && g_exeDir[1] == L':' ? 1 : 0] = 0;
+    PathJoin(g_ini, MAX_PATH, g_exeDir, L"ClashGUI.ini");
+    PathJoin(g_profilesDir, MAX_PATH, g_exeDir, L"profiles");
+    PathJoin(p, MAX_PATH, g_exeDir, L"logs");
     CreateDirectoryW(p, NULL);
     PathJoin(g_logPath, MAX_PATH, p, L"core.log");
-    PathJoin(p, MAX_PATH, g_dataDir, L"core");
+    PathJoin(p, MAX_PATH, g_exeDir, L"core");
     CreateDirectoryW(p, NULL);
     CreateDirectoryW(g_profilesDir, NULL);
 }
@@ -2114,7 +1371,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
     HANDLE mutex, t;
     wchar_t path[MAX_PATH];
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
-    WSADATA wsa;
     BOOL wantExit = cmdLine && wcsstr(cmdLine, L"--exit") != NULL;
     (void)hPrev; (void)show;
 
@@ -2126,7 +1382,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND other = FindWindowW(WND_CLASS, NULL);
         if (wantExit) {
-            /* used by the installer: let the running copy shut down cleanly (proxy off, core stopped) */
+            /* let --exit tell the running copy to stop its core and shut down */
             int i;
             if (other) PostMessageW(other, WM_APP_QUIT, 0, 0);
             for (i = 0; i < 100 && FindWindowW(WND_CLASS, NULL); i++) Sleep(100);
@@ -2138,13 +1394,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
     if (wantExit) return 0;
 
     InitPaths();
-    SetCurrentDirectoryW(g_dataDir);
+    SetCurrentDirectoryW(g_exeDir);
     EnsureIni();
-    WSAStartup(MAKEWORD(2, 2), &wsa);
 
     GetPrivateProfileStringW(L"General", L"Profile", L"", g_profile, MAX_PATH, g_ini);
     TrimW(g_profile);
-    g_sysProxyWanted = IniGetInt(L"SystemProxy", 0) != 0;
     EnsureProfileSelected();
 
     /* the core (and any `core -t`) dies with us, even if we crash */
@@ -2157,7 +1411,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
 
     g_icons[0] = MakeIcon(0x9AA0A6);
     g_icons[1] = MakeIcon(0x2F80ED);
-    g_icons[2] = MakeIcon(0x1E9E5A);
 
     ZeroMemory(&wc, sizeof wc);
     wc.cbSize = sizeof wc;
@@ -2169,7 +1422,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
     g_hwnd = CreateWindowExW(0, WND_CLASS, APP_TITLE, WS_OVERLAPPED, 0, 0, 0, 0, NULL, NULL, hInst, NULL);
     if (!g_hwnd) return 1;
 
-    /* let a non-elevated installer / second instance reach us when we run elevated (TUN) */
+    /* let back-to-back launches reach an elevated instance when we run elevated (TUN) */
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     ChangeWindowMessageFilterEx(g_hwnd, g_msgTaskbarCreated, MSGFLT_ALLOW, NULL);
     ChangeWindowMessageFilterEx(g_hwnd, WM_APP_QUIT, MSGFLT_ALLOW, NULL);
@@ -2181,9 +1434,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
         StartCore(FALSE);
     } else {
         if (!g_profile[0] || !IsSubscription(g_profile)) Notify(APP_TITLE, T(S_ERR_NO_PROFILE), FALSE);
-        /* no profile yet: still fetch the core now, so it is ready once a profile arrives */
-        IniGet(L"Core", L"", path, MAX_PATH);
-        if (!path[0] && IniGetInt(L"CoreAutoDownload", 1) && !FindCore(path)) StartCoreDownload(FALSE);
     }
     /* otherwise the selected subscription hasn't been downloaded yet; the update below starts the core */
 
@@ -2196,6 +1446,5 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
         DispatchMessageW(&msg);
     }
     if (mutex) CloseHandle(mutex);
-    WSACleanup();
     return 0;
 }

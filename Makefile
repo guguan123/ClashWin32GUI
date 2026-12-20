@@ -3,12 +3,12 @@ CC      = gcc
 WINDRES = windres
 CFLAGS  = -O2 -Wall -Wextra -Wno-unused-parameter -municode -DUNICODE -D_UNICODE
 LDFLAGS = -mwindows -municode -s
-LIBS    = -lwinhttp -lwininet -lshell32 -luser32 -lgdi32 -ladvapi32 -lws2_32 -lbcrypt
+LIBS    = -lwinhttp -lshell32 -luser32 -lgdi32 -ladvapi32
 
-SRC = src/main.c src/core.c src/net.c src/sysproxy.c src/util.c
+SRC = src/main.c src/core.c src/net.c src/util.c
 OBJ = $(SRC:src/%.c=build/%.o) build/app.res.o
 
-build/ClashMini.exe: $(OBJ)
+build/ClashGUI.exe: $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $(OBJ) $(LIBS)
 
 build/%.o: src/%.c src/common.h src/resource.h src/version.h | build

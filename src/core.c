@@ -174,8 +174,6 @@ void Core_GetCaps(const wchar_t *exe, const wchar_t *cwd, HANDLE job, CoreCaps *
     Fmt(cmd, n, L"\"%ls\" -h", exe);
     if (Run_Capture(cmd, cwd, job, 15000, &code, &out, err, 128) && out) {
         caps->pipe = strstr(out, "-ext-ctl-pipe") != NULL;
-        caps->extUI = strstr(out, "-ext-ui") != NULL;
-        caps->extCtl = strstr(out, "-ext-ctl string") != NULL && strstr(out, "-secret") != NULL;
     }
     free(out);
     free(cmd);

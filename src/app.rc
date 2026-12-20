@@ -15,11 +15,11 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "FileDescription", "Clash Mini Reloaded"
+      VALUE "FileDescription", "Clash GUI"
       VALUE "FileVersion", APP_VER_STR
-      VALUE "InternalName", "ClashMini"
-      VALUE "OriginalFilename", "ClashMini.exe"
-      VALUE "ProductName", "Clash Mini Reloaded"
+      VALUE "InternalName", "ClashWin32GUI"
+      VALUE "OriginalFilename", "ClashGUI.exe"
+      VALUE "ProductName", "Clash GUI"
       VALUE "ProductVersion", APP_VER_STR
     END
   END

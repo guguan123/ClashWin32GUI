@@ -31,60 +31,34 @@ jobs:
             $v = (Select-String -Path src/version.h -Pattern 'APP_VER_STR\s+"([^"]+)"').Matches[0].Groups[1].Value
             $label = "nightly-$($env:GITHUB_SHA.Substring(0,7))"
           }
-          "version=$v" >> $env:GITHUB_OUTPUT
           "label=$label" >> $env:GITHUB_OUTPUT
           Write-Host "version $v, label $label"
 
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: msys2/setup-msys2@v2
         with:
-          arch: x64
+          msystem: UCRT64
+          update: true
+          install: make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
 
-      - name: Build (MSVC)
-        shell: pwsh
-        run: |
-          cmd /c build.bat 2>&1 | Tee-Object -Variable out
-          $code = $LASTEXITCODE
-          if ($code -ne 0) {
-            # surface compiler / rc / linker errors as annotations
-            $out | Select-String -Pattern 'error|fatal|warning C4013|unresolved' |
-              Select-Object -First 30 | ForEach-Object { "::error::$($_.Line.Trim())" }
-            exit $code
-          }
+      - name: Build (MinGW-w64)
+        shell: msys2 {0}
+        run: make
 
-      - name: Portable zip
+      - name: Package ZIP
         shell: pwsh
         run: |
           $label = '${{ steps.ver.outputs.label }}'
-          $dir = 'dist/ClashMini'
-          New-Item -ItemType Directory -Force "$dir/core" | Out-Null
-          Copy-Item build/ClashMini.exe, README.md, LICENSE $dir/
-          # marker file: keep all data next to the exe
-          Set-Content -Path "$dir/portable" -Value 'Delete this file to store data in %LOCALAPPDATA%\ClashMiniReloaded instead.'
-          Set-Content -Path "$dir/core/README.txt" -Value 'mihomo is downloaded here automatically on first start. You can also put mihomo.exe here yourself.'
-          Compress-Archive -Path $dir -DestinationPath "dist/ClashMini-$label-portable-x64.zip"
+          $dir = 'dist/Clash GUI'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item "build/ClashGUI.exe", README.md, LICENSE $dir/
+          Compress-Archive -Path $dir -DestinationPath "dist/ClashWin32GUI-$label-x64.zip"
           Remove-Item -Recurse $dir
-
-      - name: Installer (Inno Setup)
-        shell: pwsh
-        run: |
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            choco install innosetup -y --no-progress | Out-Null
-          }
-          if (-not (Test-Path $iscc)) { $iscc = (Get-Command iscc -ErrorAction Stop).Source }
-          & $iscc /Qp "/DMyAppVersion=${{ steps.ver.outputs.version }}" "/DMyOutputName=ClashMini-${{ steps.ver.outputs.label }}-setup-x64" installer/ClashMini.iss 2>&1 | Tee-Object -Variable out
-          if ($LASTEXITCODE -ne 0) {
-            $out | Select-String -Pattern 'error|Error' | Select-Object -First 20 | ForEach-Object { "::error::$($_.Line.Trim())" }
-            exit $LASTEXITCODE
-          }
-          Get-ChildItem dist
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ClashMini-windows-x64
-          path: |
-            dist/*.zip
-            dist/*.exe
+          name: ClashWin32GUI-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
 
   release:
     needs: build
@@ -102,7 +76,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: ClashMini-windows-x64
+          name: ClashWin32GUI-windows-x64
           path: dist
 
       - name: Release (tag v*)
