@@ -1265,69 +1265,68 @@ static DWORD WINAPI WatchThread(LPVOID param)
     return 0;
 }
 
-static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
-{
-    if (msg == g_msgTaskbarCreated && msg) {
+static LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    if (uMsg == g_msgTaskbarCreated && uMsg) {
         g_trayAdded = FALSE;
-        if (!TrayAdd()) SetTimer(h, TIMER_TRAY, 2000, NULL);
+        if (!TrayAdd()) SetTimer(hwnd, TIMER_TRAY, 2000, NULL);
         return 0;
     }
-    switch (msg) {
+    switch (uMsg) {
     case WM_APP_TRAY:
-        if (lp == WM_LBUTTONUP || lp == WM_RBUTTONUP) ShowMenu();
+        if (lParam == WM_LBUTTONUP || lParam == WM_RBUTTONUP) ShowMenu();
         return 0;
     case WM_TIMER:
-        if (wp == TIMER_UPDATE) {
-            SetTimer(h, TIMER_UPDATE, UPDATE_CHECK_MS, NULL);
+        if (wParam == TIMER_UPDATE) {
+            SetTimer(hwnd, TIMER_UPDATE, UPDATE_CHECK_MS, NULL);
             CheckUpdates(FALSE, NULL);
-        } else if (wp == TIMER_DEBOUNCE) {
+        } else if (wParam == TIMER_DEBOUNCE) {
             wchar_t path[MAX_PATH];
             ULONGLONG mt;
-            KillTimer(h, TIMER_DEBOUNCE);
+            KillTimer(hwnd, TIMER_DEBOUNCE);
             if (g_coreRunning && g_profile[0]) {
                 ProfilePath(path);
                 mt = FileMtime(path);
                 if (mt && mt != g_profileMtime) ApplyProfile(FALSE);
             }
-        } else if (wp == TIMER_TRAY) {
-            if (TrayAdd()) KillTimer(h, TIMER_TRAY);
+        } else if (wParam == TIMER_TRAY) {
+            if (TrayAdd()) KillTimer(hwnd, TIMER_TRAY);
         }
         return 0;
     case WM_APP_CORE_EXIT:
-        OnCoreExit((DWORD)wp);
+        OnCoreExit((DWORD)wParam);
         return 0;
     case WM_APP_APPLY_DONE:
-        OnApplyDone((ApplyJob *)lp);
+        OnApplyDone((ApplyJob *)lParam);
         return 0;
     case WM_APP_SUB_RESULT:
-        OnSubResult((SubResult *)lp);
+        OnSubResult((SubResult *)lParam);
         return 0;
     case WM_APP_UPDATE_DONE:
-        OnUpdateDone((int)wp, (int)lp);
+        OnUpdateDone((int)wParam, (int)lParam);
         return 0;
     case WM_APP_DIR_CHANGED:
-        SetTimer(h, TIMER_DEBOUNCE, 800, NULL);
+        SetTimer(hwnd, TIMER_DEBOUNCE, 800, NULL);
         return 0;
     case WM_APP_ALREADY:
         Notify(APP_TITLE, T(S_ALREADY_RUNNING), FALSE);
         return 0;
     case WM_APP_QUIT:
-        DestroyWindow(h);
+        DestroyWindow(hwnd);
         return 0;
     case WM_POWERBROADCAST:
-        if (wp == PBT_APMRESUMEAUTOMATIC) SetTimer(h, TIMER_UPDATE, 15000, NULL);
+        if (wParam == PBT_APMRESUMEAUTOMATIC) SetTimer(hwnd, TIMER_UPDATE, 15000, NULL);
         return TRUE;
     case WM_QUERYENDSESSION:
         return TRUE;
     case WM_ENDSESSION:
-        if (wp) Shutdown();
+        if (wParam) Shutdown();
         return 0;
     case WM_DESTROY:
         Shutdown();
         PostQuitMessage(0);
         return 0;
     }
-    return DefWindowProcW(h, msg, wp, lp);
+    return DefWindowProcW(hwnd, uMsg, wParam, lParam);
 }
 
 static void EnsureIni(void)
@@ -1346,8 +1345,7 @@ static void EnsureIni(void)
 }
 
 /* Keep all application data next to the executable. */
-static void InitPaths(void)
-{
+static void InitPaths(void) {
     wchar_t *slash, p[MAX_PATH];
 
     GetModuleFileNameW(NULL, g_exePath, MAX_PATH);
@@ -1364,21 +1362,26 @@ static void InitPaths(void)
     CreateDirectoryW(g_profilesDir, NULL);
 }
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
-{
-    WNDCLASSEXW wc;
-    MSG msg;
-    HANDLE mutex, t;
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine, int nCmdShow) {
+	UNREFERENCED_PARAMETER(hPrevInstance);
+	UNREFERENCED_PARAMETER(nCmdShow);
+
+	// 定义窗口类的属性
+	WNDCLASSEXW wc = { 0 };
+	wc.cbSize = sizeof wc;
+	wc.lpfnWndProc = WindowProc;   // 设置消息处理函数
+	wc.hInstance = hInstance;      // 设置应用程序实例
+	wc.lpszClassName = WND_CLASS;  // 设置类名，用于CreateWindow时引用
+	wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP));
+
     wchar_t path[MAX_PATH];
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION li;
-    BOOL wantExit = cmdLine && wcsstr(cmdLine, L"--exit") != NULL;
-    (void)hPrev; (void)show;
+    BOOL wantExit = pCmdLine && wcsstr(pCmdLine, L"--exit") != NULL;
 
-    g_inst = hInst;
-    g_zh = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
-    g_str = g_zh ? kStrZh : kStrEn;
+    g_inst = hInstance;
+    g_str = kStrEn;
 
-    mutex = CreateMutexW(NULL, TRUE, MUTEX_NAME);
+    HANDLE mutex = CreateMutexW(NULL, TRUE, MUTEX_NAME);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND other = FindWindowW(WND_CLASS, NULL);
         if (wantExit) {
@@ -1412,14 +1415,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
     g_icons[0] = MakeIcon(0x9AA0A6);
     g_icons[1] = MakeIcon(0x2F80ED);
 
-    ZeroMemory(&wc, sizeof wc);
-    wc.cbSize = sizeof wc;
-    wc.lpfnWndProc = WndProc;
-    wc.hInstance = hInst;
-    wc.lpszClassName = WND_CLASS;
-    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(IDI_APP));
     RegisterClassExW(&wc);
-    g_hwnd = CreateWindowExW(0, WND_CLASS, APP_TITLE, WS_OVERLAPPED, 0, 0, 0, 0, NULL, NULL, hInst, NULL);
+    g_hwnd = CreateWindowExW(0, WND_CLASS, APP_TITLE, WS_OVERLAPPED, 0, 0, 0, 0, NULL, NULL, hInstance, NULL);
     if (!g_hwnd) return 1;
 
     /* let back-to-back launches reach an elevated instance when we run elevated (TUN) */
@@ -1435,16 +1432,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmdLine, int show)
     } else {
         if (!g_profile[0] || !IsSubscription(g_profile)) Notify(APP_TITLE, T(S_ERR_NO_PROFILE), FALSE);
     }
-    /* otherwise the selected subscription hasn't been downloaded yet; the update below starts the core */
+    // 否则所选的订阅尚未下载；下面的更新将启动核心
 
-    t = CreateThread(NULL, 0, WatchThread, NULL, 0, NULL);
+    HANDLE t = CreateThread(NULL, 0, WatchThread, NULL, 0, NULL);
     if (t) CloseHandle(t);
     SetTimer(g_hwnd, TIMER_UPDATE, 3000, NULL);
 
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
+	// Run the message loop.
+	MSG msg = { 0 };
+	while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+		TranslateMessage(&msg);
+		DispatchMessageW(&msg);
+	}
     if (mutex) CloseHandle(mutex);
-    return 0;
+	// msg.wParam包含PostQuitMessage传递的退出代码，通常返回0表示正常退出
+	return (int)msg.wParam;
 }
